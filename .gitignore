@@ -1,0 +1,19 @@
+# Виртуальные окружения Python
+.venv/
+venv/
+env/
+
+# Кэш и скомпилированные файлы Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Настройки IDE и системные файлы (PyCharm, VS Code, macOS, Windows)
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Профили/кэш браузера, если они создаются при запуске agent.py
+.playwright/
+browser_data/
