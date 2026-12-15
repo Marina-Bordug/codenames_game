@@ -9,7 +9,7 @@ import json
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-MODEL = "qwen2.5:1.5b"
+MODEL = "qwen2.5:7b"
 
 
 def _request(endpoint: str, **payload: str) -> dict[str, object]:
