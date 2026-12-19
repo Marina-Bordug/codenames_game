@@ -20,7 +20,7 @@ def _request(endpoint: str, **payload: str) -> dict[str, object]:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=1800) as response:
+        with urlopen(request, timeout=20) as response:
             result = json.load(response)
             if not isinstance(result, dict):
                 raise RuntimeError("Ollama вернула неожиданный формат ответа.")

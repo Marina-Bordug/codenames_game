@@ -1,7 +1,7 @@
 """Оценка безопасности кандидатов и выбор финальной подсказки (задача Участника 3)."""
 
 import re
-from support.llm import ask
+import support.llm as llm
 from .board import Board
 from .vectors import closest_match
 
@@ -43,7 +43,7 @@ def pick_best_clue(
         "полёт: 6"
     )
 
-    response = ask(prompt)
+    response = llm.ask(prompt)
     llm_scores = _parse_scores(response)
 
     def total_score(item: tuple[str, list[str]]) -> float:

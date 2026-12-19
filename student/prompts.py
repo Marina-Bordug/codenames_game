@@ -1,59 +1,130 @@
 """Генерация кандидатов-подсказок через локальную LLM (задача Участника 2)."""
 
 import re
-from support.llm import ask
+import support.llm as llm
 from .board import Board
 
 
 def generate_candidates(board: Board) -> list[tuple[str, list[str]]]:
-    """Спросить у LLM 6-8 ассоциаций, каждая из которых объединяет 2-3 наших слова."""
-    ours = ", ".join(board["ours"])
-    forbidden = ", ".join(board["all"])
-    assassin = ", ".join(board["assassin"])
+    """Сгенерировать до 10-12 кандидатов вида (слово_подсказка, [целевые_слова])."""
+    ours = board["ours"]
+    if not ours:
+        return []
 
-    prompt = (
-        "Ты опытный капитан в настольной игре Codenames.\n"
-        f"НАШИ СЛОВА (нужно объединить по 2-3 штуки): {ours}\n"
-        f"ЧЁРНОЕ СЛОВО-УБИЙЦА (категорически нельзя ассоциировать с ним!): {assassin}\n"
-        f"ЗАПРЕЩЁННЫЕ СЛОВА (нельзя использовать их и однокоренные к ним): {forbidden}\n\n"
-        "ПРАВИЛА:\n"
-        "1. Подсказка — строго ОДНО русское существительное в именительном падеже единственного числа.\n"
-        "2. Запрещены прилагательные, глаголы, дефисы и однокоренные слова к словам на столе.\n"
-        "3. Каждая подсказка должна связывать 2 или 3 наших слова по смыслу.\n\n"
-        "ПРИМЕР ХОРОШЕГО ОТВЕТА:\n"
-        "КОСМОС: ЛУНА, РАКЕТА, ЗВЕЗДА\n"
-        "ПОЛЁТ: РАКЕТА, ПТИЦА\n\n"
-        "Напиши 7 лучших вариантов строго в формате:\n"
-        "ПОДСКАЗКА: СЛОВО1, СЛОВО2\n"
-        "Никаких пояснений, нумерации и лишнего текста."
+    # 1. Основной запрос: просим объединить по 2-3 наших слова
+    prompt_main = _build_main_prompt(board)
+    response_main = llm.ask(prompt_main)
+    candidates = _parse_response(response_main, ours)
+
+    # 2. Если модель выдала меньше 3 хороших вариантов (например, осталась 1-2 карточки
+    # или модель сбилась с формата), делаем второй страховочный запрос
+    if len(ours) <= 2:
+        prompt_backup = _build_backup_prompt(board)
+        response_backup = llm.ask(prompt_backup)
+        candidates.extend(_parse_response(response_backup, ours))
+    if len(candidates) < 3:
+        prompt_backup = _build_backup_prompt(board)
+        response_backup = llm.ask(prompt_backup)
+        candidates.extend(_parse_response(response_backup, ours))
+
+    return _deduplicate(candidates)
+
+
+def _build_main_prompt(board: Board) -> str:
+    """Сформировать основной промпт с жёсткими правилами и примерами."""
+    ours_str = ", ".join(board["ours"])
+    assassin_str = ", ".join(board["assassin"])
+    opponents_str = ", ".join(board["opponents"])
+    forbidden_str = ", ".join(board["all"])
+
+    return (
+        "Ты профессиональный капитан в игре Codenames (Кодовые имена).\n"
+        f"НАШИ КАРТОЧКИ (нужно связать по 2 или 3 штуки): {ours_str}\n"
+        f"ЧЁРНАЯ КАРТОЧКА-УБИЙЦА (СМЕРТЕЛЬНО ОПАСНО, избегай любых ассоциаций!): {assassin_str}\n"
+        f"ЧУЖИЕ КАРТОЧКИ (нельзя помогать сопернику): {opponents_str}\n"
+        f"ВСЕ СЛОВА НА ДОСКЕ (запрещено использовать их и однокоренные слова): {forbidden_str}\n\n"
+        "ТВОЯ ЗАДАЧА:\n"
+        "Придумай 8 разных слов-ассоциаций. Каждая подсказка должна объединять 2 или 3 НАШИ карточки, "
+        "но НЕ подходить к чёрной и чужим карточкам.\n\n"
+        "СТРОГИЕ ПРАВИЛА:\n"
+        "1. Подсказка — строго ОДНО русское существительное в именительном падеже (например: космос, театр, океан).\n"
+        "2. ЗАПРЕЩЕНЫ прилагательные (лунный, красный), глаголы, наречия, дефисы и аббревиатуры.\n"
+        "3. ЗАПРЕЩЕНЫ однокоренные слова к любым словам на доске (если есть ЛУНА — нельзя ЛУННИК).\n\n"
+        "ПРИМЕРЫ ПРАВИЛЬНОЙ ЛОГИКИ:\n"
+        "Пример 1 (карточки ЛУНА, РАКЕТА, ЗВЕЗДА): космос: ЛУНА, РАКЕТА, ЗВЕЗДА\n"
+        "Пример 2 (карточки ЯБЛОКО, ГРУША): фрукт: ЯБЛОКО, ГРУША\n"
+        "Пример 3 (карточки МОЛОТОК, ГВОЗДЬ, ДОСКА): ремонт: МОЛОТОК, ГВОЗДЬ, ДОСКА\n\n"
+        "4. ЗАПРЕЩЕНЫ слишком общие, пустые слова вроде: действие, предмет, вещь, явление, часть, вид, тип.\n"
+        "5. Используй строго ЕДИНСТВЕННОЕ число (например, 'инструмент', а не 'инструменты').\n"
+        "Выведи ровно 8 строк строго в формате:\n"
+        "ПРИМЕРЫ ПРАВИЛЬНОЙ ЛОГИКИ:\n"
+        "космос: ЛУНА, РАКЕТА, ЗВЕЗДА\n"
+        "фрукт: ЯБЛОКО, ГРУША\n"
+        "ремонт: МОЛОТОК, ГВОЗДЬ, ДОСКА\n\n"
+        "Теперь напиши 8 своих строк для НАШИХ КАРТОЧЕК по тому же образцу (сначала одно новое русское существительное, потом двоеточие, потом 2-3 наши карточки через запятую). "
+        "Не пиши нумерацию, скобки, кавычки и объяснения."
     )
 
-    response = ask(prompt)
-    return _parse_response(response, board["ours"])
+
+def _build_backup_prompt(board: Board) -> str:
+    """Упрощённый запасной промпт, если первый запрос дал мало кандидатов."""
+    ours_str = ", ".join(board["ours"])
+    assassin_str = ", ".join(board["assassin"])
+    forbidden_str = ", ".join(board["all"])
+
+    return (
+        f"Даны слова: {ours_str}.\n"
+        f"Для каждого слова или пары слов подбери одно связанное по смыслу русское существительное "
+        f"в именительном падеже.\n"
+        f"Нельзя использовать слова: {forbidden_str} и любые однокоренные к ним.\n"
+        f"Подсказка не должна быть связана со словом: {assassin_str}.\n"
+        "Формат ответа (строго по одной на строку):\n"
+         "Формат ответа (строго по одной на строку, без слова 'подсказка'):\n"
+        "Напиши 5 строк в формате:\n"
+        "тема: КАРТОЧКА1, КАРТОЧКА2\n"
+        "Например: фрукт: ЯБЛОКО, ГРУША"
+    )
 
 
 def _parse_response(text: str, ours: list[str]) -> list[tuple[str, list[str]]]:
-    """Разобрать строки вида 'ПОДСКАЗКА: СЛОВО1, СЛОВО2' в список кортежей."""
-    ours_upper = {w.upper(): w for w in ours}
-    results: list[tuple[str, list[str]]] = []
+    """Превратить текст от LLM в список кортежей (слово_подсказка, [список_наших_слов])."""
+    ours_map = {w.strip().upper(): w.strip() for w in ours}
+    parsed: list[tuple[str, list[str]]] = []
+    STOP_WORDS = {"подсказка", "ассоциация", "слово", "ответ", "пример", "вариант", "действие",
+                  "действия", "предмет", "предметы", "вещь", "вещи", "явление", "тема"}
 
-    for line in text.splitlines():
-        if ":" not in line:
+    for raw_line in text.splitlines():
+        if ":" not in raw_line:
             continue
-        clue_part, targets_part = line.split(":", 1)
-        # Очищаем слово-подсказку от лишних символов и приводим к нижнему регистру
-        clue_words = re.findall(r"[А-Яа-яЁё]+", clue_part)
-        if not clue_words:
-            continue
-        clue = clue_words[0].lower()
 
-        # Проверяем, какие из указанных слов реально есть в наших карточках
-        raw_targets = re.findall(r"[А-Яа-яЁё]+", targets_part)
-        matched_targets = [
-            ours_upper[t.upper()] for t in raw_targets if t.upper() in ours_upper
-        ]
+        left, right = raw_line.split(":", 1)
+
+        # Извлекаем первое русское слово слева от двоеточия (убирая цифры вроде "1. космос")
+        clue_tokens = re.findall(r"[А-Яа-яЁё]+", left)
+        if not clue_tokens:
+            continue
+        clue = clue_tokens[0].lower()
+        if clue in STOP_WORDS:
+            continue
+
+        # Извлекаем целевые слова справа и оставляем только те, что реально есть в board["ours"]
+        target_tokens = re.findall(r"[А-Яа-яЁё]+", right)
+        matched_targets: list[str] = []
+        for token in target_tokens:
+            upper_tok = token.upper()
+            if upper_tok in ours_map and ours_map[upper_tok] not in matched_targets:
+                matched_targets.append(ours_map[upper_tok])
 
         if matched_targets:
-            results.append((clue, matched_targets))
+            parsed.append((clue, matched_targets))
 
-    return results
+    return parsed
+
+
+def _deduplicate(candidates: list[tuple[str, list[str]]]) -> list[tuple[str, list[str]]]:
+    """Убрать повторяющиеся слова-подсказки, оставляя вариант с наибольшим охватом слов."""
+    best_by_clue: dict[str, list[str]] = {}
+    for clue, targets in candidates:
+        if clue not in best_by_clue or len(targets) > len(best_by_clue[clue]):
+            best_by_clue[clue] = targets
+    return list(best_by_clue.items())
