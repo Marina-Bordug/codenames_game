@@ -6,13 +6,14 @@
 """
 
 import json
+import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-MODEL = "qwen2.5:7b"
+MODEL = os.getenv("CODENAMES_MODEL", "qwen2.5:7b")
 
 
-def _request(endpoint: str, **payload: str) -> dict[str, object]:
+def _request(endpoint: str, timeout=20, **payload) -> dict[str, object]:
     """Отправить запрос приложению Ollama на этом компьютере и прочитать ответ целиком."""
     request = Request(
         f"http://127.0.0.1:11434/api/{endpoint}",
@@ -20,7 +21,7 @@ def _request(endpoint: str, **payload: str) -> dict[str, object]:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urlopen(request, timeout=20) as response:
+        with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
             if not isinstance(result, dict):
                 raise RuntimeError("Ollama вернула неожиданный формат ответа.")
@@ -36,18 +37,12 @@ def _request(endpoint: str, **payload: str) -> dict[str, object]:
         ) from error
 
 
-def ask(question: str) -> str:
-    """Принять вопрос строкой, дождаться ответа Qwen и вернуть его тоже строкой.
-
-    При первом обращении Ollama загрузит модель, если её ещё нет на ноутбуке.
-    Последующие вопросы обрабатываются локально с уже скачанной моделью.
-    """
+def ask(question: str, *, timeout=20) -> str:
+    """Install the selected model before play. Never pull during a turn."""
     try:
-        result = _request("generate", prompt=question)
-    except FileNotFoundError:
-        print("Скачиваю модель. Это нужно только в первый раз.", flush=True)
-        _request("pull")
-        result = _request("generate", prompt=question)
+        result = _request("generate", timeout=timeout, prompt=question)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"Сначала установите модель: ollama pull {MODEL}") from exc
     text = result.get("response")
     if not isinstance(text, str):
         raise RuntimeError("В ответе Ollama нет текста.")

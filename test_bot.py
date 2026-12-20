@@ -31,9 +31,14 @@ boards = {
     )
 }
 
-for name, board in boards.items():
-    print(f"\n=== {name} ===")
-    print("Наши слова:", ", ".join(board["ours"]))
-    print("Чёрное слово:", ", ".join(board["assassin"]))
-    clue = get_clue(board)
-    print("Итог:", clue)
+if __name__ == "__main__":
+    for name, board in boards.items():
+        print(f"\n=== {name} ===")
+        print("Наши слова:", ", ".join(board["ours"]))
+        print("Чёрное слово:", ", ".join(board["assassin"]))
+        try:
+            clue = get_clue(board)
+        except ValueError as exc:
+            print(exc)
+            continue
+        print("Итог:", clue)

@@ -1,72 +1,122 @@
-"""Оценка безопасности кандидатов и выбор финальной подсказки (задача Участника 3)."""
-
+"""Shortlist by board evidence, then require an explicit judge decision."""
 import re
 import support.llm as llm
-from .board import Board
-from .vectors import closest_match
+from .prompts import targets
+from .vectors import Profiles, norm
 
 
-def pick_best_clue(
-    candidates: list[tuple[str, list[str]]], board: Board
-) -> str:
-    """Выбрать самую безопасную и точную подсказку и вернуть строку 'слово число'."""
-    # Убираем дубликаты кандидатов, оставляя вариант с наибольшим числом целевых слов
-    unique: dict[str, list[str]] = {}
-    for word, targets in candidates:
-        if word not in unique or len(targets) > len(unique[word]):
-            unique[word] = targets
-
-    items = list(unique.items())[:6]  # ограничиваем до 6 штук для быстрого ответа LLM
-    if len(items) == 1:
-        word, targets = items[0]
-        return f"{word} {min(len(targets), len(board['ours']))}"
-
-    candidates_text = "\n".join(
-        f"- {word} (для слов: {', '.join(targets)})" for word, targets in items
-    )
-    assassin = ", ".join(board["assassin"])
-    opponents = ", ".join(board["opponents"])
-
-    prompt = (
-        "Оцени кандидаты-подсказки для игры Codenames по 10-балльной шкале.\n"
-        f"ЧЁРНОЕ СЛОВО-УБИЙЦА (опасность №1): {assassin}\n"
-        f"ЧУЖИЕ СЛОВА (опасность №2): {opponents}\n\n"
-        f"КАНДИДАТЫ:\n{candidates_text}\n\n"
-        "КРИТЕРИИ:\n"
-        "1. Если подсказка хоть немного ассоциируется с ЧЁРНЫМ словом — ставь 0 баллов.\n"
-        "2. Если подсказка подходит к ЧУЖИМ словам — снижай оценку.\n"
-        "3. Чем очевиднее и точнее связь со своими словами (особенно если их 2 или 3) — тем выше балл.\n\n"
-        "Выведи оценку для каждого слова строго в формате:\n"
-        "слово: балл\n"
-        "Например:\n"
-        "космос: 9\n"
-        "полёт: 6"
-    )
-
-    response = llm.ask(prompt)
-    llm_scores = _parse_scores(response)
-
-    def total_score(item: tuple[str, list[str]]) -> float:
-        word, targets = item
-        base = llm_scores.get(word, 5.0)
-        # Бонус за объединение 2-3 слов, чтобы бот не играл по 1 слову
-        combo_bonus = 1.5 * (len(targets) - 1)
-        # Дополнительная страховка по словарю vectors.py против чёрного слова
-        black_penalty = 5.0 * closest_match(word, board["assassin"])
-        return base + combo_bonus - black_penalty
-
-    best_word, best_targets = max(items, key=total_score)
-    count = max(1, min(len(best_targets), len(board["ours"])))
-    return f"{best_word} {count}"
-
-
-def _parse_scores(text: str) -> dict[str, float]:
-    """Разобрать строки вида 'слово: 8' в словарь оценок."""
-    scores: dict[str, float] = {}
+def _parse_judge_response(text, ours):
+    result = {}
+    seen = set()
     for line in text.splitlines():
-        match = re.search(r"([А-Яа-яЁё]+)\s*:\s*([0-9]+(?:[.,][0-9]+)?)", line)
-        if match:
-            word = match.group(1).lower()
-            val = float(match.group(2).replace(",", "."))
-            scores[word] = val
-    return scores
+        parts = [part.strip() for part in line.split("|")]
+        word = parts[0].lower()
+        if word in seen:
+            result.pop(word, None)
+            continue
+        seen.add(word)
+        if len(parts) != 3 or not re.fullmatch("[а-яё]+", word):
+            continue
+        score, raw = parts[1:]
+        if not re.fullmatch(r"(?:10(?:[.,]0+)?|[0-9](?:[.,][0-9]+)?)", score):
+            continue
+        cards = targets(raw, ours)
+        if len(cards) != len(set(x.strip().lower() for x in raw.split(",") if x.strip())):
+            cards = []
+        result[word] = float(score.replace(",", ".")), cards
+    return result
+
+
+def peak(profile, group):
+    return max(profile[group], default=0)
+
+
+def shortlist(candidates, board, profiles, rejected):
+    groups = {}
+    canonical = {}
+    for word, cards in candidates:
+        if norm(word) in rejected or peak(profiles(word), "assassin"):
+            continue
+        word = canonical.setdefault(norm(word), word)
+        group = tuple(c for c in board["ours"] if c in cards)
+        if group:
+            groups.setdefault(word, set()).add(group)
+
+    def evidence(word, group):
+        p = profiles(word)
+        values = [v for c, v in zip(board["ours"], p["ours"]) if c in group]
+        return (min(values) + .25 * sum(values) + .4 * (min(len(values), 3)-1)
+                - 4 * peak(p, "opponents") - 1.5 * peak(p, "neutral"))
+
+    pool = [(w, max(gs, key=lambda g: (evidence(w, g), g))) for w, gs in groups.items()]
+    pool.sort(key=lambda item: -evidence(*item))
+    selected = pool[:4]
+    covered = {g for _, g in selected}
+    for item in pool[4:]:
+        if len(selected) == 6:
+            break
+        if item[1] not in covered or not peak(profiles(item[0]), "ours"):
+            selected.append(item)
+            covered.add(item[1])
+    return (selected + [item for item in pool if item not in selected])[:6]
+
+
+def pick_best_clue(candidates, board, *, ask=None, profiles=None, rejected=None, stats=None):
+    ask = ask or llm.ask
+    profiles = profiles or Profiles(board)
+    rejected = set() if rejected is None else rejected
+    items = shortlist(candidates, board, profiles, rejected)
+    if not items:
+        return None
+    if stats is not None:
+        stats["judged"] = len(items)
+    prompt = (
+        "Оцени подсказки Codenames. Для каждой подсказки назови только очевидно связанные свои карты."
+        "\nЕсли подходит убийце или чужим, ставь 0. Если есть риск нейтральной карты, ставь 1–3."
+        " Только очевидной безопасной связи ставь 7–10."
+        "\nСвои: " + ", ".join(board["ours"]) +
+        "\nУбийца: " + ", ".join(board["assassin"]) +
+        "\nЧужие: " + ", ".join(board["opponents"]) +
+        "\nНейтральные: " + ", ".join(board["neutral"]) +
+        "\nПодсказки и предполагаемые цели:\n" +
+        "\n".join(f"{w} -> {', '.join(g)}" for w, g in items) +
+        "\nВерни по одной строке на каждую подсказку без пояснений."
+        "\nФормат: подсказка | балл | СВОЯ КАРТА, СВОЯ КАРТА"
+        "\nПовтори слева точно эти слова: " + ", ".join(w for w, _ in items))
+    parsed = _parse_judge_response(ask(prompt), board["ours"])
+    ranked = []
+    for word, group in items:
+        if word not in parsed:
+            # A missing or malformed judgment cannot become a reserve approval.
+            rejected.add(norm(word))
+            continue
+        score, cards = parsed[word]
+        cards = [c for c in cards if c in group]
+        p = profiles(word)
+        risk = 4 * peak(p, "opponents") + 1.5 * peak(p, "neutral")
+        k = min(len(cards), 3 if score >= 8 else 2)
+        if score < 7 or not k or risk >= score:
+            rejected.add(norm(word))
+            continue
+        hits = [v for c, v in zip(board["ours"], p["ours"]) if c in cards]
+        value = score + .8 * (k-1) + .5 * min(hits) - risk
+        ranked.append((value, -risk, word, k))
+    if stats is not None:
+        stats["confirmed"] = len(ranked)
+    if not ranked:
+        return None
+    checked = set()
+    for _, _, word, count in sorted(ranked, reverse=True):
+        if profiles.unknown_black:
+            # If the leader is unsafe, try a different set of targets once.
+            group = dict(items)[word]
+            if group in checked or len(checked) >= 2:
+                continue
+            checked.add(group)
+            response = ask(f"Есть ли смысловая связь слова «{word}» с карточкой "
+                           f"«{', '.join(board['assassin'])}»? При сомнении ответь ДА. Ответь только ДА или НЕТ.")
+            if response.strip().upper().rstrip(".") != "НЕТ":
+                rejected.add(norm(word))
+                continue
+        return f"{word} {count}"
+    return None

@@ -1,6 +1,7 @@
 """Русский словарь pymorphy3 разбирает написание слов, а families.txt связывает однокоренные слова."""
 
 import re
+from functools import lru_cache
 import unicodedata
 from pathlib import Path
 
@@ -25,9 +26,10 @@ def russian_words(text: str) -> list[str]:
     return re.findall(r"[а-яё]+", text.lower())
 
 
-def dictionary_entries(word: str) -> list[Parse]:
+@lru_cache(maxsize=4096)
+def dictionary_entries(word: str) -> tuple[Parse, ...]:
     """Получить известные словарю разборы. Для одного написания их может быть несколько."""
-    return [entry for entry in morph.parse(word.lower()) if entry.is_known]
+    return tuple(entry for entry in morph.parse(word.lower()) if entry.is_known)
 
 
 def word_forms(word: str) -> list[str]:
@@ -39,7 +41,8 @@ def word_forms(word: str) -> list[str]:
     return list(dict.fromkeys(forms))
 
 
-def word_families(word: str) -> set[str]:
+@lru_cache(maxsize=4096)
+def word_families(word: str) -> frozenset[str]:
     """Найти все группы слова. Слова за пределами словаря родства сравниваются по форме."""
     forms = [form.replace("ё", "е") for form in word_forms(word)]
-    return {FAMILY.get(form, form) for form in forms}
+    return frozenset(FAMILY.get(form, form) for form in forms)
